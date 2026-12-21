@@ -227,3 +227,51 @@ short:
   mismatch). Workaround: a one-field struct slot, e.g.
   `struct { const void *__single chunk; } slot;` — the member carries exactly
   the required annotation and `&slot.chunk` is accepted.
+- **Several pointers sharing one count field is not annotatable.** libpng's
+  `row_buf`/`prev_row`/`big_row_buf`/`big_prev_row`/`try_row`/`tst_row` all
+  describe the same `rowbytes`: `__counted_by(rowbytes)` on any of them makes
+  every `rowbytes` assignment demand a paired assignment to *all* of them,
+  and `_Set`/self-assignments do not satisfy the checker (assigning a counted
+  pointer demands the count in the same scope, which then demands the other
+  pointers). Keep the fields plain and forge a bounded view **per use** from
+  the struct (`png_row_buf_view(png_ptr)` = forge over `row_buf`/`rowbytes`).
+  The same applies to constant counts: `__counted_by(PNG_MAX_PALETTE_LENGTH)`
+  on a field that may be `NULL` makes every `= NULL` / fresh-allocation
+  assignment "always fail".
+- **`__unsafe { }` does not lift count-group or `__sized_by` checks.**
+  `memset` on a `__single` pointer, `zstream.avail_in = …` after `next_in`
+  was set in another scope, and `rowbytes` assignments all still error inside
+  `__unsafe`. Fix with a forged view (`__unsafe_forge_bidi_indexable` inside
+  `__unsafe`, then operate on the view) or `_Set(ptr, count, new_ptr,
+  new_count)` — but `_Set` errors with "multiple consecutive assignments"
+  when the pointer was assigned immediately before; in that case a plain
+  assignment in the same scope is already fine.
+- **`__unsafe_forge_bidi_indexable` takes a pointer type** (`char *`, not
+  `char`), must be called inside `__unsafe`, and its result must be stored in
+  a `T * __bidi_indexable` local (guarded with `#ifdef __SAFE_C__` / plain
+  fallback). A `PNG_UNSAFE_BEGIN`/`END` pair used as an `if` branch breaks
+  `else` binding (`do { … } while (0);` / `__unsafe { … } ;` is a separate
+  statement) — wrap the branch in braces.
+- **`_Nullable` goes after the `*`** (`void *_Nullable`, `char * PNG_NULLABLE`);
+  `_Nullable void *` is rejected ("cannot be applied to non-pointer type").
+  Annotating a return type through a macro (`PNG_FUNCTION(void *_Nullable, …)`)
+  does not reliably take effect — `return NULL` still errors; wrap legitimate
+  NULL returns in `PNG_UNSAFE_BEGIN` instead of fighting the inference.
+- **`__null_terminated` on struct fields that are interior pointers into one
+  packed allocation hurts.** libpng's `png_text.key`/`lang`/`lang_key`/`text`
+  are offsets into a single buffer; annotating them makes arithmetic by more
+  than one error ("can only increase the value by one"). Keep them plain
+  and forge one bounded view over the whole allocation, setting the fields
+  from offsets into the view.
+- **A green `-fsyntax-only` gate does not mean `safecc` can codegen the file.**
+  Safe C 0.5.25 aborts (SIGABRT, IR generation) compiling `pngread.c` to an
+  object while `-fsyntax-only` passes; the crash is flag-independent
+  (`-O0`/`-g0`/`-Xclang -disable-llvm-passes` all crash). Compile every
+  in-scope file to an object as a separate verification step, and bisect
+  crashes by `#if 0`-ing function ranges (cut at function boundaries).
+  Report such crashes as compiler bugs, not port errors.
+- **Helpers defined only under `__SAFE_C__` in a shared header need plain
+  fallbacks in the same header** (`#else` branch with the plain cast), or the
+  stock build fails with undeclared-function errors. Per-file local fallbacks
+  (as parallel agents will write) then duplicate the header's — centralize
+  them and delete the locals.

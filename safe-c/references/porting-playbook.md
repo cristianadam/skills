@@ -198,7 +198,10 @@ message, in PORT.md.
 5. Front-end tier 0 errors / 0 warnings; ownership counts recorded. Note the
    ownership tier blocks a real build (hundreds of residual errors in
    tinycbor), so the library build passes `-mllvm
-   -safe-c-ownership=false`; the gate is the front-end tier.
+   -safe-c-ownership=false`; the gate is the front-end tier. Also compile
+   every in-scope file to an object with `safecc`: a green `-fsyntax-only`
+   gate does not guarantee codegen works (Safe C 0.5.25 aborts compiling
+   libpng's `pngread.c` while the syntax check passes).
 6. Benchmark vs the pre-port build and report the residual honestly. zlib:
    core 1.01-1.03x at levels 6/9 (inflate at parity), 1.37x at level 1 (the
    least per-byte work, so the fixed check overhead weighs relatively more);
