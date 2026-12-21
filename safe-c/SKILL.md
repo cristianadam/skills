@@ -217,6 +217,31 @@ short:
   terminator byte first. Conversely a `const void *` parameter refuses a
   terminated-string argument ("requires a linear search for the terminator"),
   so pick the parameter type by which caller you can launder.
+- **Raw Safe C annotations in public headers can silently "work" in plain
+  builds on one platform and break on others.** libpng's `png.h` spelled
+  `__counted_by(4)` directly on parameters instead of using its own
+  `PNG_COUNTED_BY()` macro; Apple's SDK `sys/cdefs.h` defines
+  `__counted_by(N)` as an empty macro, so stock-clang/macOS builds passed
+  while a GCC/Linux build would fail to parse the header. Always route
+  annotations through the project's own macros that expand to nothing for
+  every stock compiler; never rely on a system header's compatibility shim.
+- **The checker rejects some legacy libc functions on thread-safety grounds,
+  and the sanctioned replacement may itself be unavailable.** `strerror()` is
+  refused ("may write its text into one buffer every thread shares, so two
+  threads calling it race"); the suggested fix is to print `errno` as a
+  number. But libpng restricts itself to the C89/POSIX API (`_POSIX_SOURCE`
+  in `pngpriv.h`), which on macOS hides the C99 `snprintf` declaration, so
+  the digits must be formatted by hand (libpng's `png_image_error_errno`).
+  Do not launder `strerror` with `__unsafe` — the race is real.
+- **Passing a local buffer to a function that copies it but does not keep it
+  needs `_Noescape`.** The checker refuses: "a buffer passed as a terminated
+  string is checked for its terminator only for the call, but 'p' may keep
+  the pointer". When the callee genuinely copies (libpng's `png_image_error`
+  → `png_safecat`), mark the parameter `_Noescape` behind a project macro
+  (`PNG_NOESCAPE`); callers may then pass stack buffers. For a pure copy
+  loop over a `const char *` parameter, walking it with `*p`/`p++` is also
+  accepted (indexing a `__terminated_by` pointer is not) and is simpler than
+  `__null_terminated_to_indexable` when no bounds arithmetic is needed.
 - **Splitting a tagged union into plain structs for Safe C can drop load-bearing
   aliasing.** tinycbor's `CborEncoder.data` union aliased `ptr` with `writer`,
   which is how nested containers inherited the caller's sink function in writer

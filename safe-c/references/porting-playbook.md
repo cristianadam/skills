@@ -58,7 +58,11 @@ The annotations shape everything else, so do them before fixing errors:
    everywhere. Note: `-fsafe-c` auto-includes the compiler's own
    `safec.h` (same include guard), so a project-local copy is a no-op under
    the compiler — define the port's macros in a header that is always
-   processed (zlib's `zutil.h`).
+   processed (zlib's `zutil.h`). Do not rely on a system header's
+   compatibility shim: Apple's SDK `sys/cdefs.h` defines `__counted_by(N)`
+   as empty, so raw `__counted_by` in a public header *appears* to work in
+   plain macOS builds and breaks on GCC/Linux (libpng's `png.h` hit this;
+   the fix was routing everything through `PNG_COUNTED_BY`).
 2. Annotate by the contract that holds on *every* path. The gzip-header bug
    class: `name` counted by `name_max` is valid when reading a header but 0
    on the write path — the enforced view was empty and any access trapped.
@@ -120,7 +124,15 @@ Walk the front-end errors file by file. The categories map to
 - Don't rewrite code the errors don't point at.
 - A function's result may borrow from its parameters; it may not borrow from
   a local.
-- Warnings to zero too (except `-Wunused-unsafe`).
+- Warnings to zero too (except `-Wunused-unsafe`). Where a codebase cannot
+  reach zero warnings cheaply — libpng's `pngset.c` carries 37
+  `-Wbounds-safety-single-to-count` memcpy warnings, and each real fix is a
+  forged view before the copy — a **warning ratchet** is an acceptable,
+  documented CI fallback: record per-file warning counts in a baseline file
+  and fail only on *regressions* (counts may only decrease; libpng's
+  `scripts/safe-c/safe-c-check.sh` ratchets against `final.txt`). Say so in
+  PORT.md — the ratchet is a deviation from the zero-warning ideal, not a
+  replacement for it; keep driving the counts down.
 
 The ownership tier is *not* a gate: count the remaining errors, group them by
 category (casts with no rule, conversions, used-after-the-call borrow
@@ -218,7 +230,10 @@ message, in PORT.md.
 - A safe-c job: install the Safe C release tarball, run the count script (or
   `scripts/safe-c-check.sh` from this skill) over the in-scope files; fail on
   front-end errors or warnings, record the ownership counts. Pin the release
-  version.
+  version. If the port cannot reach zero warnings (see the ratchet note in
+  step 5), the job may fail only on front-end errors and on warning
+  *regressions* against a committed baseline — but say so in the project
+  docs; the skill's script itself keeps the strict zero-warning default.
 - Keep the toolchain lookup portable (no hardcoded user paths): `$SAFECXX`,
   then `safecc`/`safec++` on `PATH`, then `$SAFE_C_LOCAL` (a toolchain bin
   directory or the compiler path), then a documented `~/Tools/safe-c-*`

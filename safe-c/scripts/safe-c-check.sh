@@ -20,6 +20,13 @@
 # If no toolchain is found it prints a message and exits 0, so it is safe to
 # call from CI on machines without the toolchain (CI can instead use a
 # Dockerfile bundling the Safe C release package).
+#
+# This script enforces the strict gate: zero front-end errors AND zero
+# warnings (except -Wunused-unsafe).  Ports that cannot reach zero warnings
+# cheaply may instead use a warning *ratchet* (per-file baseline counts, fail
+# only on regressions) — see the ratchet note in step 5 of
+# references/porting-playbook.md (libpng's port does this).  A ratcheting
+# variant must document the deviation in the project's PORT.md.
 set -u
 
 find_safecc() {
