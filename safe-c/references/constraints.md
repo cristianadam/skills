@@ -1,7 +1,8 @@
 # Safe C constraint table: refused construct → Safe-C-legal replacement
 
-Each row was hit while porting zlib 1.4 (the `safe-c` branch) and the two
-reference ports (`safe-c-project/lz4-safe-c`, `safe-c-project/zstd-safe`).
+Each row was hit while porting zlib 1.4 (the `safe-c` branch), the two
+reference ports (`safe-c-project/lz4-safe-c`, `safe-c-project/zstd-safe`), and
+tinycbor 7.2 (the `safe-c` branch).
 "Refused" means `safecc -fsafe-c` rejects it (front-end tier) or the runtime
 bounds model traps on it; the replacement column is the pattern that worked.
 
@@ -16,7 +17,8 @@ where the same construct appears at both scales.
 
 | Refused | Replacement |
 | --- | --- |
-| Following a caller buffer pointer (`next_in`, a dictionary, a user string) anywhere in the library | Annotate the field/parameter `_Nullable _Unchecked __unsafe_indexable`; forge a bounded view of it *once* where it comes in — `__unsafe_forge_bidi_indexable(T, p, n)` with the API's count `n` — and follow only the view. The API pairs each pointer with its count; that pairing is the trusted contract, documented at each forge. |
+| Following a caller buffer pointer (`next_in`, a dictionary, a user string) anywhere in the library | Annotate the field/parameter `_Nullable _Unchecked __unsafe_indexable`; forge a bounded view of it *once* where it comes in — `__unsafe_forge_bidi_indexable(T, p, n)` with the API's count `n` — and follow only the view. The API pairs each pointer with its count; that pairing is the trusted contract, documented at each forge. **Exception — public, copyable cursor structs:** a `__bidi_indexable` member is a 24-byte fat pointer (ABI break for plain consumers) and an `_Unchecked` member may not be copied; keep such members plain and forge the view *per use* over the remaining bytes (tinycbor's `CborValue`/`CborEncoder` model). |
+| A public cursor struct whose members would need a bounded view | Plain members + per-use forgery: reads/writes forge the remaining-range view (`[ptr, end)`); advances launder through a view forged over exactly the advanced count and re-forge the result as a single pointer (the advanced cursor sits one past the view, where a plain conversion traps). |
 | A helper returning a caller buffer as a plain pointer | Return the *view* (its result type carries `__counted_by(n)`), or read the cursor out through a small function-level `__unsafe` helper (`__unsafe_forge_single`) and forge the view at the call site. |
 | Keeping a view of a caller buffer across a call that may re-read the cursor | Re-acquire the view after the call; the borrow does not survive it. |
 | A cursor field that can hold one-past-the-end (the output cursor after the last byte) | It is `__unsafe_indexable`; read it through `__unsafe_forge_single` (the sanctioned conversion). The result keeps an *empty* runtime view: indexing it traps, and converting it back to a plain pointer traps when it sits at/above the old view's end ("Pointer above bounds while casting"). Re-forge with `__unsafe_forge_single` before handing it to code that passes it on (zlib's `inf_leave` / `updatewindow`). |
@@ -48,6 +50,7 @@ where the same construct appears at both scales.
 | Following a NUL-terminated caller string (`gz_header.name`) | Annotate the field `__null_terminated` (the API contract); follow it through the sanctioned `__null_terminated_to_indexable` conversion — a run-time terminator scan that traps if the caller broke the contract. The view's upper bound is the terminator's address (the NUL is *not* in the view), so the length is `__ptr_upper_bound(q) - q`, and loops that write the string synthesize the terminator at the end. |
 | Annotating a string field with a count that is only valid on one path | The gzip-header bug class: `name` counted by `name_max` is fine when *reading* a header but 0 on the *write* path, so the enforced view was empty and any access trapped. Annotate by the contract that holds on every path (`__null_terminated`), and test every path. |
 | Hand-written byte-scan/SWAR loops with pointer arithmetic | `string_view`-style monotone cursors and `find`-based loops where the language has them; in C, keep the loop but index through a forged counted view — the checks are per-access, and the portable path must compute identical results (byte-identical gate). |
+| A helper parameter that takes both NUL-terminated strings and raw buffers | `const char *` params are inferred terminated *even with `_Unchecked`* (a counted buffer passed to one is terminator-scanned and traps if the NUL is outside the count); `const void *` params refuse terminated-string args. Pick the type by which caller you can launder, and for a counted buffer whose NUL sits one past the count (open_memstream: `p[size]`), forge a view *including* the terminator before `__unsafe_null_terminated_from_indexable` — its run-time scan stays within the source's view. |
 | `memcpy` between two views that overlap by design (window copies, match copies) | `__unsafe` with both sides forged to the exact byte count; the overlap is the algorithm, not a bug. A helper that *returns* the destination would re-bind the caller's cursor to a narrow (or empty) view — return nothing and let the caller advance its own cursor. |
 
 ## Control flow and checker mechanics
@@ -58,6 +61,7 @@ where the same construct appears at both scales.
 | Chained assignment `a = b = expr` to two counted fields (crashes the checker: `FinalizePreAssignCheck` assert) | Split into two assignments. |
 | Static initializers of pointer fields ("cannot check static initializers", ClangIR limitation) | Document them as a known limitation; the fields are borrows of global data. |
 | A function marked `__unsafe` whose body would pass the checks | Rejected by the compiler ("keep them on"): put only the lines that need it in `__unsafe { }` blocks instead. |
+| The address of a local `T *` passed to a `T **` out-parameter (the checker's suggested declarations loop — each fix produces a new mismatch) | A one-field struct slot: `struct { T *__single x; } slot; f(&slot.x, ...);` — the member carries exactly the required annotation and its address is accepted. |
 | An `__unsafe { }` block inside a function-level `__unsafe` function | Redundant — the function-level annotation already covers the body; review passes remove these. |
 | Assigning an uncounted owned pointer to a counted field | "Assigning ... with count value of N ... always fails": assign from a constant-counted source (an array member of the same struct, e.g. `state->lencode = state->codes;`) or forge. |
 | Arithmetic on a *single* (bounds-less) pointer | Refused even inside `__unsafe`; launder by assigning to a local inside a small `__unsafe` block first, then do the arithmetic. |

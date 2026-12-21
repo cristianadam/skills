@@ -182,3 +182,48 @@ short:
   block and report it upstream.
 - A `~/Tools/safe-c-*` glob for the toolchain can pick a stale directory when
   several versions are kept side by side; set `SAFECXX` explicitly then.
+- **A `__bidi_indexable` pointer is a fat pointer (24 bytes: pointer +
+  lower/upper bounds), so it must never be a member of a public struct.** It
+  changes the struct layout, making a Safe C-built library ABI-incompatible
+  with every plain-compiled consumer (tinycbor: `sizeof(CborValue)` was 32
+  plain vs 48 Safe C, and every parser test crashed). An `_Unchecked` member
+  is 8 bytes but may not be *copied* ("a copy would share it") — fatal for an
+  API that copies cursor structs by value. Keep such members **plain** and
+  forge the bounded view **per use** over the bytes that remain (tinycbor's
+  cursor model). The compiler's front-end tier does not catch this — only
+  running the plain-built test suite against the Safe C library does.
+- **A green front-end gate does not mean the library works.** The gate is
+  `-fsyntax-only`; ABI breakage and run-time traps (one-past-the-end
+  conversions, terminator scans, bounds checks) only appear when you build and
+  run the tests against the Safe C artifact. Always do the full
+  build-and-test cycle, and make sure the artifact under test is really the
+  Safe C one: swapping a prebuilt `lib*.a` into a plain build tree gets
+  silently overwritten when make rebuilds the archive from the plain objects —
+  swap the per-source `.o` files instead.
+- **The ownership tier blocks a real build.** `safecc -fsafe-c` with ownership
+  on rejects the documented residual (hundreds of errors in tinycbor), so the
+  library build passes `-mllvm -safe-c-ownership=false`; the gate is the
+  front-end tier, ownership is counted and documented, not gated.
+- **CMake feature checks fail under safecc** (`check_symbol_exists`,
+  `check_c_source_compiles`): their test programs are not Safe-C-legal
+  (pthread, open_memstream, ...), so features get silently disabled. Pre-set
+  the affected cache variables (e.g. `-DHAVE_OPEN_MEMSTREAM=ON`).
+- **`const char *` parameters are inferred NUL-terminated even when marked
+  `_Unchecked`**, and passing a counted/indexable buffer to one triggers a
+  run-time terminator scan that traps if the NUL is outside the counted range
+  (open_memstream's buffer is terminated at `p[size]`, one past the count).
+  `__unsafe_null_terminated_from_indexable` is *not* a pure relabelling — its
+  scan runs within the source's view; forge a view that includes the
+  terminator byte first. Conversely a `const void *` parameter refuses a
+  terminated-string argument ("requires a linear search for the terminator"),
+  so pick the parameter type by which caller you can launder.
+- **Splitting a tagged union into plain structs for Safe C can drop load-bearing
+  aliasing.** tinycbor's `CborEncoder.data` union aliased `ptr` with `writer`,
+  which is how nested containers inherited the caller's sink function in writer
+  mode; after the split they called a garbage pointer (SIGSEGV). Audit every
+  read/write of the aliased members, and let the test suite gate the result.
+- **The address-of-a-local-double-pointer out-parameter pattern can loop the
+  checker's own suggestions** (each suggested declaration produces a new
+  mismatch). Workaround: a one-field struct slot, e.g.
+  `struct { const void *__single chunk; } slot;` — the member carries exactly
+  the required annotation and `&slot.chunk` is accepted.

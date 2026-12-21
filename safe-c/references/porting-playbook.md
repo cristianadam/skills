@@ -173,7 +173,17 @@ message, in PORT.md.
 
 ## 7. Verify
 
-1. Full test suite green.
+1. Full test suite green — **run it against the Safe C artifact, not just a
+   Safe C syntax check.** A green front-end gate does not mean the library
+   works: ABI breakage (a `__bidi_indexable` public-struct member is a 24-byte
+   fat pointer — tinycbor's `sizeof(CborValue)` was 32 plain vs 48 Safe C) and
+   run-time traps only appear when the plain-built tests link the Safe C
+   library. When swapping the Safe C objects into a plain build tree, swap the
+   per-source `.o` files, not the `lib*.a` — make rebuilds the archive from the
+   plain objects and silently tests those instead. CMake feature checks
+   (`check_symbol_exists`, `check_c_source_compiles`) also fail under safecc
+   (their test programs are not Safe-C-legal), so pre-set the affected cache
+   variables (e.g. `-DHAVE_OPEN_MEMSTREAM=ON`).
 2. Byte-for-byte output diff vs the pre-port build over the test corpus,
    with nondeterministic fields normalized (gzip MTIME: zero bytes 4..7).
 3. Cross-decode: each build decodes the other's output.
@@ -181,16 +191,24 @@ message, in PORT.md.
    `deflateSetHeader` with name/comment/extra/hcrc, large *and* 16-byte
    output buffers — the small one splits the header write across many
    `deflate()` calls, exercising the resume path). The gate must trap on the
-   pre-fix build.
-5. Front-end tier 0 errors / 0 warnings; ownership counts recorded.
+   pre-fix build. tinycbor's writer-mode container-inheritance bug (a union
+   split into structs dropped the load-bearing `ptr`/`writer` aliasing) was
+   caught by the existing `writerApi` tests — audit aliased members whenever a
+   union becomes a struct.
+5. Front-end tier 0 errors / 0 warnings; ownership counts recorded. Note the
+   ownership tier blocks a real build (hundreds of residual errors in
+   tinycbor), so the library build passes `-mllvm
+   -safe-c-ownership=false`; the gate is the front-end tier.
 6. Benchmark vs the pre-port build and report the residual honestly. zlib:
    core 1.01-1.03x at levels 6/9 (inflate at parity), 1.37x at level 1 (the
    least per-byte work, so the fixed check overhead weighs relatively more);
    end-to-end gzip decompression 1.88x is ~96% the disabled hardware
-   CRC-32, not the Safe C code. Isolate the core (raw streams, no checksums)
-   from the checksum paths before drawing conclusions; the SIMD-disabled
-   checksums dominate end-to-end numbers. Do not chase the residual with
-   `__unsafe`.
+   CRC-32, not the Safe C code. tinycbor: ~5.7x on a check-heavy small-integer
+   encode microbenchmark (both Debug) — a cursor-heavy library pays the
+   per-access checks on every step. Isolate the core (raw streams, no
+   checksums) from the checksum paths before drawing conclusions; the
+   SIMD-disabled checksums dominate end-to-end numbers. Do not chase the
+   residual with `__unsafe`.
 
 ## 8. Enforce in CI
 
