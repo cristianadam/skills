@@ -1,0 +1,184 @@
+---
+name: safe-c
+description: >-
+  Write or port C code to be Safe-C-legal (verified by the Safe C compiler,
+  safecc -fsafe-c -fsyntax-only). Use when asked to make a C codebase Safe
+  C-compliant, to annotate buffers/ownership (_Owned, __counted_by,
+  _Nullable), to set up a Safe C proof check (script, CI job), or to run a
+  review pass that removes __unsafe escape hatches.
+license: BSD-3-Clause
+compatibility: >-
+  Designed for coding agents with shell access (Claude Code, Codex CLI, and
+  similar). Requires the Safe C toolchain (safecc); the check script skips
+  gracefully when it is missing.
+disable-model-invocation: false
+argument-hint: "[project directory] [files to check]"
+metadata:
+  author: Cristian Adam
+  version: "1.0"
+  category: tool
+---
+
+# Safe C Porting & Verification
+
+Safe C (https://github.com/safe-c-project/safe-c) is a hardened C dialect:
+code that compiles under `safecc -fsafe-c` is *provably* free of memory-unsafe
+constructs outside `__unsafe` (no out-of-bounds access, no use-after-free, no
+dangling pointers). Upstream also ships an official per-file skill
+(https://github.com/safe-c-project/safe-c-skill, `skills/safe-c`) that fixes
+errors one at a time as the compiler reports them. This skill is the
+complement: it is for **porting whole codebases** — choosing the annotation
+model, restructuring buffers around it, and setting up the verification
+harness. Use upstream's loop for single-file fixes; use this skill (and its
+playbook) for ports.
+
+Distilled from the zlib 1.4 port (`safe-c` branch), following the conventions
+of the two reference ports: `safe-c-project/lz4-safe-c` and
+`safe-c-project/zstd-safe`.
+
+## Setup
+
+1. Check for the compiler: `safecc --version`. If it is missing:
+   - macOS and Linux: `brew install safe-c-project/tap/safe-c`
+   - or download a package from
+     https://github.com/safe-c-project/safe-c/releases/latest
+     (it unpacks to a `safe-c-<os>-<arch>` directory).
+2. Safe C needs a hardened libc++/libc (its bounds checks come from there);
+   on macOS export `SDKROOT=$(xcrun --show-sdk-path)` before compiling.
+3. Install the official upstream skill if you also do single-file fixes:
+   Claude Code: `/plugin marketplace add safe-c-project/safe-c-skill` then
+   `/plugin install safe-c@safe-c-project` (Codex: `codex plugin marketplace
+   add safe-c-project/safe-c-skill` + `codex plugin add safe-c@safe-c-project`).
+
+## The proof check
+
+The only ground truth is the compiler, in two tiers:
+
+```bash
+# front-end tier: bounds, null, types, casts — must be ZERO
+safecc -fsafe-c -fsyntax-only -ferror-limit=0 -w -I. \
+  -mllvm -safe-c-ownership=false <file.c>
+
+# full tier: adds the ownership rules — counted, but NOT a gate
+safecc -fsafe-c -fsyntax-only -ferror-limit=0 -w -I. <file.c>
+```
+
+The front-end tier is the gate: zero errors, zero warnings (except
+`-Wunused-unsafe`, which is suppressed). The ownership tier is *counted and
+documented by category, not gated*: the reference ports ship with them (lz4
+done at 68; zlib at 104) because the suggested fixes (a small `__unsafe`
+function per cast) would hide the trust from the call sites. `scripts/
+safe-c-check.sh` wraps both tiers with a portable toolchain lookup.
+
+## The annotation model (what a C port looks like)
+
+Full table with examples: `references/constraints.md`. The pieces that shape
+the design the most:
+
+1. **Caller buffers are borrows, followed only through bounded views.**
+   A `next_in`/`next_out`-style pair (pointer + count from the API contract)
+   is annotated `_Nullable _Unchecked __unsafe_indexable`; the library
+   forges a bounded view of it *once*, where it comes in
+   (`__unsafe_forge_bidi_indexable(T, p, n)`), and every later access is
+   checked against that view at run time.
+2. **Internal state buffers are owned and counted.**
+   `_Owned` + `__counted_by(<size field>)`, assigned through a `_Set(ptr,
+   count, new_ptr, new_count)` helper so pointer and count move together —
+   the count-group rule refuses assigning a counted pointer without its
+   count in the same scope.
+3. **Cursors that can hold one-past-the-end** are read through
+   `__unsafe_forge_single` (the sanctioned conversion); such a pointer keeps
+   an *empty* runtime view — indexing it traps. Never hand one back as a
+   write cursor.
+4. **Opaque casts go through small function-level `__unsafe` helpers** —
+   `void*` state casts, the allocator's `voidpf`, `void*` for `memset`. One
+   documented helper per cast, never an inline cast.
+5. **Back pointers and caller-owned borrows are `_Unchecked` fields**, read
+   out through small `__unsafe` helpers; the borrow does not survive calls
+   that may change the owner — re-acquire after them.
+6. **NUL-terminated caller strings** are `__null_terminated` fields, followed
+   through the sanctioned `__null_terminated_to_indexable` conversion (a
+   run-time terminator scan that traps on a contract violation); the view's
+   upper bound is the terminator's address, so the length is the distance.
+7. **SIMD/asm paths are disabled under `__SAFE_C__`**; the portable C paths
+   must compute identical results (a byte-identical-output gate proves it).
+
+## Agent rules (from upstream, applied to ports)
+
+- Never silence an error with `__unsafe` to make a file compile; never change
+  compiler flags to make an error go away. If no safe rewrite exists, stop
+  and report — don't guess.
+- Don't rewrite code the errors don't point at (for ports: restructure only
+  what the ownership model forces you to).
+- A function's result may borrow from its parameters; it may not borrow from
+  a local.
+- After the file compiles, build and run the tests: out-of-bounds indexes
+  trap at run time under hardened libc.
+- Every `__unsafe` site carries a comment saying what it trusts and why the
+  safe rewrite is impossible.
+
+## Porting playbook
+
+Step-by-step procedure (scope, annotation pass, structural pass, review
+passes, verification, benchmarking): `references/porting-playbook.md`. In
+short:
+
+1. Get the toolchain, pick the scope (core files; I/O wrappers and tests may
+   stay plain C — Safe C objects link with stock objects), baseline the
+   error counts per file.
+2. Annotate the public structs first (nullable/counted/owned), behind macros
+   that expand to nothing for every other compiler.
+3. Fix the *structural* issues: internal buffers owned + counted with `_Set`,
+   caller buffers as borrows with views forged at entry, opaque casts through
+   helpers.
+4. Drive the front-end tier to zero errors and zero warnings; document the
+   ownership errors by category.
+5. Run review passes that remove `__unsafe` blocks which buy no safety
+   (patterns listed in the playbook); each removal verified against the
+   compiler and the test suite.
+6. Verify: build plain and Safe C libraries side by side; round trip,
+   byte-identical output, cross-decode, and a regression gate per latent bug
+   found.
+7. Benchmark and report the residual honestly (zlib core: 1.01-1.03x at
+   levels 6/9; end-to-end gzip decompression 1.88x is dominated by the
+   disabled hardware CRC-32, not the Safe C code).
+8. Add the CI job so the proof is enforced on every commit, with a portable
+   toolchain lookup that skips gracefully when the toolchain is absent.
+
+## Gotchas learned the hard way
+
+- `__unsafe_forge_bidi_indexable` is pointer-identity at run time: it records
+  the view `[p, p+n)` and every later read/write is checked against it,
+  **even inside `__unsafe`** (which lifts compile-time rules only). It
+  performs no run-time validation of the range — the forge is a trusted step.
+- `__unsafe_forge_single` keeps an **empty** runtime view: indexing it at all
+  traps. Never hand such a pointer back as a write cursor.
+- Converting a bounded pointer to a plain pointer is checked at run time: it
+  traps ("Pointer above bounds while casting") when the pointer sits at or
+  above the view's end — e.g. an output cursor after the last buffer byte was
+  consumed. Re-forge such a cursor with `__unsafe_forge_single` before
+  passing it on.
+- Arithmetic on a plain (bounds-less) pointer is a compile error — and a
+  *single* pointer's arithmetic is refused even inside `__unsafe`; launder it
+  by assigning to a local inside a small `__unsafe` block first.
+- Assigning an uncounted owned pointer to a counted field "always fails";
+  assign from a constant-counted source (an array member of the same struct)
+  or forge.
+- The ownership checker reports cast/conversion errors even inside
+  `__unsafe { }` blocks (a block lifts every rule except ownership).
+- A function marked `__unsafe` whose body would pass the checks is *rejected*
+  ("keep them on") — put only the lines that need it in `__unsafe { }`
+  blocks instead.
+- Chained assignment `a = b = expr` to two counted fields crashes the
+  checker; split them. Static initializers cannot be checked (ClangIR
+  limitation); document them.
+- An annotation valid on one path can be empty on another: the gzip-header
+  `name` was counted by `name_max`, which is 0 on the write path, so the
+  enforced view was empty and any `deflateSetHeader` + `deflate` trapped.
+  Test every path that touches an annotated field, not just the read path.
+- Sanctioned conversions can be context-dependent (the same
+  `__null_terminated_to_indexable` conversion is accepted in one function and
+  refused in another): that is a checker inconsistency — keep the `__unsafe`
+  block and report it upstream.
+- A `~/Tools/safe-c-*` glob for the toolchain can pick a stale directory when
+  several versions are kept side by side; set `SAFECXX` explicitly then.
