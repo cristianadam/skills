@@ -300,3 +300,46 @@ short:
   stock build fails with undeclared-function errors. Per-file local fallbacks
   (as parallel agents will write) then duplicate the header's — centralize
   them and delete the locals.
+- **A green front-end count-group pass does not mean the store is safe at run
+  time — the extent model is count-driven, not forge-driven.** For a
+  `__counted_by` field the run-time extent is the count at the last pointer
+  store; a forged extent is ignored after store. A pointer+count store is
+  atomic (no check) only when the pointer carries a trust token (a forge, a
+  local array, a `malloc`); a self-load (`p = p`) is **not** atomic, and a
+  standalone count store of `C` requires `C` ≤ the current extent. In a loop,
+  re-store the pointer as a fresh forged pair each iteration
+  (`next_in = forge_cbytes_off(base + consumed, remaining); avail_in =
+  remaining;`) rather than a self-refresh. The toolchain's `_View z_stream`
+  (its own `share/safe-c-types/zlib.h`, which wins over system and port
+  `zlib.h`) is the case that bites. Full model + front-end pairing rules:
+  `references/constraints.md`.
+- **UBSan "Alignment, null, or object-size error" on a plain read of a
+  function-pointer-array field** (or a pointer field of a `malloc`'d element
+  reached through a large struct) fires when a conditional write to the same
+  field is visible in the same function, even though the read is in bounds.
+  Read the field through a raw offset load in a small `__unsafe` helper
+  (`*(T *)((char *)p + offsetof(struct, field) + i * sizeof(void*))`) — the
+  raw load bypasses the check, the plain `s->field[i]` read does not.
+- **Every hardened-libc memory/file op checks the runtime view of its buffer
+  args** — `memcpy`, `memset`, `memcmp`, `fread`, `fwrite` all trap ("Bounds
+  check failed") when the pointer's view is smaller than the operation. A
+  plain `T *` has a one-element view, so any multi-byte op on it (or `p[i]`
+  with `i > 0`) traps; forge a view — **both sides**, when either is plain —
+  before the call. `strlen` is the exception: it scans to NUL and does **not**
+  check.
+- **`__counted_by(N)` on a *function parameter* is a plain-clang no-op on
+  macOS** (the SDK `sys/cdefs.h` shims it empty), so — unlike a counted
+  *struct field*, which changes layout — it can sit in shared code without a
+  `#ifdef` on that platform (still prefer the project macro for portability).
+  When enforced, `N` must be ≤ the buffer extent the caller actually passes,
+  or the hardened call traps: annotate by the bytes the callee genuinely
+  touches (libpng's `optimize_cmf` reads only `data[0]`/`data[1]` →
+  `__counted_by(2)`, not the larger `data_size`).
+- **Forging a view at the wrong offset is a silent data-corruption bug the
+  syntax gate won't catch.** libpng's `png_combine_row` forged the row view
+  over `row_buf` (offset 0 = the filter byte) instead of `row_buf + 1` (the
+  data); every decoded row came out shifted one byte (the filter value leaked
+  into pixel 0) and the front-end gate stayed green (the view was wide
+  enough). Only a byte-for-byte decode comparison against the pre-port build
+  caught it. When a buffer has a leading header byte, forge over the full
+  `n + 1` buffer and step the view past the header.

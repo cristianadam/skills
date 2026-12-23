@@ -220,7 +220,11 @@ message, in PORT.md.
    end-to-end gzip decompression 1.88x is ~96% the disabled hardware
    CRC-32, not the Safe C code. tinycbor: ~5.7x on a check-heavy small-integer
    encode microbenchmark (both Debug) — a cursor-heavy library pays the
-   per-access checks on every step. Isolate the core (raw streams, no
+   per-access checks on every step. libpng: ~1.13-1.42× end-to-end (decode a
+   touch higher than encode) — SIMD is disabled in both libpng *and* the Safe
+   C zlib port, so the residual is per-access bounds checks on the per-row
+   memory ops plus the lost SIMD, not one or the other in isolation. Isolate
+   the core (raw streams, no
    checksums) from the checksum paths before drawing conclusions; the
    SIMD-disabled checksums dominate end-to-end numbers. Do not chase the
    residual with `__unsafe`.
