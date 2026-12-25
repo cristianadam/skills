@@ -2,10 +2,10 @@
 name: safe-c
 description: >-
   Write or port C code to be Safe-C-legal (verified by the Safe C compiler,
-  safecc -fsafe-c -fsyntax-only). Use when asked to make a C codebase Safe
-  C-compliant, to annotate buffers/ownership (_Owned, __counted_by,
-  _Nullable), to set up a Safe C proof check (script, CI job), or to run a
-  review pass that removes __unsafe escape hatches.
+  safecc -fsafe-c with an explicit bounds mode and -fsyntax-only). Use when
+  asked to make a C codebase Safe C-compliant, to annotate buffers/ownership
+  (_Owned, __counted_by, _Nullable), to set up a Safe C proof check (script,
+  CI job), or to run a review pass that removes __unsafe escape hatches.
 license: BSD-3-Clause
 compatibility: >-
   Designed for coding agents with shell access (Claude Code, Codex CLI, and
@@ -45,6 +45,9 @@ of the two reference ports: `safe-c-project/lz4-safe-c` and
      (it unpacks to a `safe-c-<os>-<arch>` directory).
 2. Safe C needs a hardened libc++/libc (its bounds checks come from there);
    on macOS export `SDKROOT=$(xcrun --show-sdk-path)` before compiling.
+   Safe C 0.5.28 also requires an explicit bounds mode; the runtime-checked
+   ports use `-fsafe-c-bounds=runtime` (use `proven` only for a proven-bounds
+   build).
 3. Install the official upstream skill if you also do single-file fixes:
    Claude Code: `/plugin marketplace add safe-c-project/safe-c-skill` then
    `/plugin install safe-c@safe-c-project` (Codex: `codex plugin marketplace
@@ -56,12 +59,16 @@ The only ground truth is the compiler, in two tiers:
 
 ```bash
 # front-end tier: bounds, null, types, casts — must be ZERO
-safecc -fsafe-c -fsyntax-only -ferror-limit=0 -w -I. \
+safecc -fsafe-c -fsafe-c-bounds=runtime -fsyntax-only -ferror-limit=0 -w -I. \
   -mllvm -safe-c-ownership=false <file.c>
 
 # full tier: adds the ownership rules — counted, but NOT a gate
-safecc -fsafe-c -fsyntax-only -ferror-limit=0 -w -I. <file.c>
+safecc -fsafe-c -fsafe-c-bounds=runtime -fsyntax-only -ferror-limit=0 -w -I. <file.c>
 ```
+
+For Safe C 0.5.28, the explicit bounds flag is required.  `runtime` matches
+ports that rely on hardened runtime checks; `proven` is for code built with a
+proven-bounds contract.  Do not use either mode to suppress diagnostics.
 
 The front-end tier is the gate: zero errors, zero warnings (except
 `-Wunused-unsafe`, which is suppressed). The ownership tier is *counted and
@@ -100,8 +107,29 @@ the design the most:
    through the sanctioned `__null_terminated_to_indexable` conversion (a
    run-time terminator scan that traps on a contract violation); the view's
    upper bound is the terminator's address, so the length is the distance.
-7. **SIMD/asm paths are disabled under `__SAFE_C__`**; the portable C paths
-   must compute identical results (a byte-identical-output gate proves it).
+7. **SIMD/asm paths require an explicit trust review.** Intrinsics can be
+   enabled under `__SAFE_C__` when each kernel has an audited function-level
+   `__unsafe` boundary and explicitly annotated cursors; assembly paths remain
+   disabled unless separately ported. Portable fallbacks must compute
+   identical results (a byte-identical-output gate proves it).
+
+### SIMD and assembly paths
+
+Safe C 0.5.27 and later support function-level `__unsafe` for audited SIMD
+kernels.  This covers NEON load/store builtin diagnostics such as `SC0043`,
+but it does **not** make plain pointer arithmetic or indexing legal.  Use
+`__unsafe_indexable` on the kernel's local row/plane/coefficient cursors (or
+forge bounded views), while keeping public prototypes and structure layouts
+unchanged.  The zlib, libpng, and libjpeg-turbo ports demonstrate this pattern.
+
+Audit every row, plane, block, tail buffer, alignment, and padding extent at
+the kernel boundary.  Do not enable a whole SIMD directory merely because
+`WITH_SIMD=ON`: compile every in-scope kernel to an object, test the SIMD path
+against the portable path byte-for-byte, and retain a scalar fallback where
+required.  x86 NASM and other assembly paths remain outside the Safe C core
+unless they have their own audited port.  CMake feature probes may need
+pre-set cache values under `safecc`, but the actual kernels must still pass
+the front-end and object gates.
 
 ## Agent rules (from upstream, applied to ports)
 
@@ -159,8 +187,10 @@ short:
   consumed. Re-forge such a cursor with `__unsafe_forge_single` before
   passing it on.
 - Arithmetic on a plain (bounds-less) pointer is a compile error — and a
-  *single* pointer's arithmetic is refused even inside `__unsafe`; launder it
-  by assigning to a local inside a small `__unsafe` block first.
+  *single* pointer's arithmetic is refused even inside an `__unsafe` block.
+  For audited SIMD kernels, use function-level `__unsafe` together with
+  `__unsafe_indexable` local cursors (or forged bounded views); do not treat
+  `__unsafe` alone as permission for pointer arithmetic.
 - Assigning an uncounted owned pointer to a counted field "always fails";
   assign from a constant-counted source (an array member of the same struct)
   or forge.
@@ -343,3 +373,31 @@ short:
   enough). Only a byte-for-byte decode comparison against the pre-port build
   caught it. When a buffer has a leading header byte, forge over the full
   `n + 1` buffer and step the view past the header.
+
+## Additional lessons from libjpeg-turbo
+
+- **`__unsafe_forge_bidi_indexable` takes a byte count, not an element
+  count.** Use separate project macros for element-count and byte-count
+  callers (for example, multiply by `sizeof(*(T)0)` in the former), and audit
+  every call site. A short view can pass `-fsyntax-only` and still trap on the
+  first out-of-range access at run time.
+- **Never wrap `setjmp()` in a helper function.** The jump target must be in
+  the function that owns the `jmp_buf`; use direct calls in that function and
+  isolate only the libc non-local-exit boundary with a narrow `__unsafe` block
+  when required.
+- **Precision or token-substitution wrappers can make Safe C link signatures
+  incompatible.** If `-fno-safe-c-link-check` is unavoidable, document the
+  reason and keep the front-end gate running without that flag; never use it
+  to hide front-end errors.
+- **Forge the actual allocation extent, not just the logical element count.**
+  Zero-component loops must remain valid, and allocations rounded up for MCU
+  alignment need views covering the rounded extent.
+- **Clean rebuilds matter.** Included `.c` files and forced-CMake-compiler
+  setups may not track header dependencies or add Release optimization flags.
+  Rebuild from clean and explicitly verify `-O3 -DNDEBUG` before benchmarking.
+- **SIMD builtins need their own trust review.** NEON load/store builtins can
+  fail with `SC0043`; Safe C 0.5.27+ function-level `__unsafe` can cover those
+  diagnostics, but plain cursor arithmetic still needs `__unsafe_indexable`
+  or bounded views. Keep public ABI declarations plain, audit all extents,
+  compile every kernel to an object, and compare SIMD with scalar output.
+  See “SIMD and assembly paths” above.

@@ -1,10 +1,12 @@
 # Safe C constraint table: refused construct → Safe-C-legal replacement
 
-Each row was hit while porting zlib 1.4 (the `safe-c` branch), the two
-reference ports (`safe-c-project/lz4-safe-c`, `safe-c-project/zstd-safe`), and
-tinycbor 7.2 (the `safe-c` branch).
+Each row was hit while porting zlib 1.4 (the `safe-c` branch), the reference
+ports (`safe-c-project/lz4-safe-c`, `safe-c-project/zstd-safe`), tinycbor 7.2
+(the `safe-c` branch), and libjpeg-turbo.
 "Refused" means `safecc -fsafe-c` rejects it (front-end tier) or the runtime
 bounds model traps on it; the replacement column is the pattern that worked.
+Safe C 0.5.28 proof commands must also specify `-fsafe-c-bounds=runtime` for
+runtime-checked ports (or `proven` for a proven-bounds build).
 
 For the generic per-error rewrite table see the upstream skill
 (https://github.com/safe-c-project/safe-c-skill, `skills/safe-c/SKILL.md`)
@@ -69,6 +71,17 @@ where the same construct appears at both scales.
 | The address of a local `T *` passed to a `T **` out-parameter (the checker's suggested declarations loop — each fix produces a new mismatch) | A one-field struct slot: `struct { T *__single x; } slot; f(&slot.x, ...);` — the member carries exactly the required annotation and its address is accepted. |
 | An `__unsafe { }` block inside a function-level `__unsafe` function | Redundant — the function-level annotation already covers the body; review passes remove these. |
 | Assigning an uncounted owned pointer to a counted field | "Assigning ... with count value of N ... always fails": assign from a constant-counted source (an array member of the same struct, e.g. `state->lencode = state->codes;`) or forge. |
-| Arithmetic on a *single* (bounds-less) pointer | Refused even inside `__unsafe`; launder by assigning to a local inside a small `__unsafe` block first, then do the arithmetic. |
+| Arithmetic on a *single* (bounds-less) pointer | Refused even inside an `__unsafe` block. For audited SIMD kernels, use function-level `__unsafe` together with `__unsafe_indexable` local cursors or bounded views; otherwise launder through a local inside a small `__unsafe` block. |
 | A function-pointer-array field (or a pointer field of a `malloc`'d element reached through a large struct) that **traps at run time** with a UBSan "Alignment, null, or object-size error" on a plain read | The trap fires when a **conditional write to the same field is visible in the same function** (e.g. `if (s->read_filter[0] == NULL) init(s); … s->read_filter[i](…)`), even though the read itself is in bounds. Reading the field alone, or with no visible write, is fine. Workaround: read the field through a **raw offset load** — `char * __unsafe_indexable b; __unsafe { b = (char *)p; return *(T *)(b + offsetof(struct, field) + i * sizeof(void*)); }` in a small `__unsafe` helper (the same pattern as reading `__single` struct fields out). Verified: the raw load bypasses the object-size check; the plain `s->field[i]` read does not. |
 | A sanctioned conversion refused in one function but accepted in an identical one elsewhere | Checker inconsistency (seen with `__null_terminated_to_indexable` in `deflateBound` vs `deflate`): keep the `__unsafe` block, comment it, report upstream. |
+
+## Whole-codebase and build-system lessons
+
+| Refused / trap | Replacement |
+| --- | --- |
+| A forge view is too short at run time even though the front-end gate passes | `__unsafe_forge_bidi_indexable(T, p, n)` takes **bytes**. Use an element-count wrapper that multiplies by `sizeof(*(T)0)` and a separate byte-count macro; audit every call site and run runtime tests. |
+| `setjmp()`/`longjmp()` error recovery breaks after being wrapped in a helper | Call `setjmp()` directly in the function owning the `jmp_buf`; never use a helper for the jump target. A narrow `__unsafe` block can isolate the libc boundary without changing that ownership. |
+| Safe C link signatures differ across precision or token-substitution wrappers | If `-fno-safe-c-link-check` is unavoidable, document the reason and keep the front-end gate without that flag. Do not use it to suppress front-end diagnostics. |
+| A valid zero-element loop or rounded allocation traps after adding invariant checks | Skip work when the logical count is zero, and forge the actual allocated extent (including alignment padding), rather than aborting valid legacy paths. |
+| A forced-CMake-compiler build is unoptimized or does not rebuild included sources | Clean rebuild, explicitly verify Release flags such as `-O3 -DNDEBUG`, and do not trust incremental dependency tracking for included `.c` files. Benchmark only after confirming the flags. |
+| NEON load/store builtins fail with `SC0043` | Safe C 0.5.27+ function-level `__unsafe` can cover the builtin diagnostics, but plain cursor arithmetic still fails. Use `__unsafe_indexable` local cursors or bounded views, keep public ABI declarations plain, audit row/plane/block/tail extents, compile every kernel to an object, and compare SIMD with scalar output. Do not enable SIMD merely with `WITH_SIMD=ON`. |

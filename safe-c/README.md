@@ -1,8 +1,9 @@
 # Safe C Porting & Verification
 
 Write or port C code to be Safe-C-legal — verified by the Safe C compiler
-(`safecc -fsafe-c -fsyntax-only`), with the front-end tier at zero errors and
-`__unsafe` used only for trusted forges and casts, never to silence errors.
+(`safecc -fsafe-c -fsafe-c-bounds=runtime -fsyntax-only` for runtime-checked
+ports), with the front-end tier at zero errors and `__unsafe` used only for
+trusted forges, casts, and audited SIMD kernels, never to silence errors.
 
 This skill is for **porting whole codebases**: choosing the annotation model
 (caller buffers as borrows with bounded views, internal buffers owned and
@@ -18,8 +19,8 @@ first, then sweep per-file errors with the upstream loop.
 
 ## What's in it
 
-- `SKILL.md` — the two-tier proof check, the annotation model, the agent
-  rules, and the porting playbook summary.
+- `SKILL.md` — the two-tier proof check, the annotation model, audited SIMD
+  trust boundaries, the agent rules, and the porting playbook summary.
 - `references/constraints.md` — refused-construct → replacement table from a
   real port (zlib 1.4), organized by category: caller buffers, internal
   state buffers, opaque casts, strings and byte scans, checker mechanics.
@@ -51,7 +52,8 @@ brew install safe-c-project/tap/safe-c
 
 On macOS, export `SDKROOT=$(xcrun --show-sdk-path)` before compiling (the
 check script does it for you). Safe C's bounds checks come from the hardened
-libc.
+libc. Safe C 0.5.28 requires an explicit bounds mode; the script defaults to
+`runtime`, and `SAFE_C_BOUNDS=proven` selects a proven-bounds build.
 
 ## License
 

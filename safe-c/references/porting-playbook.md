@@ -37,12 +37,16 @@ Write a count script (the zlib port's `safe-c-count.sh` is a good model) that
 runs, per in-scope file, two tiers:
 
 ```bash
-safecc -fsafe-c -fsyntax-only -ferror-limit=0 -w -I. \
+safecc -fsafe-c -fsafe-c-bounds=runtime -fsyntax-only -ferror-limit=0 -w -I. \
   -mllvm -safe-c-ownership=false <file.c>   # front-end tier: the gate
-safecc -fsafe-c -fsyntax-only -ferror-limit=0 -w -I. <file.c>   # + ownership
+safecc -fsafe-c -fsafe-c-bounds=runtime -fsyntax-only -ferror-limit=0 -w -I. <file.c>   # + ownership
 ```
 
-plus a warning count (`-w` off, except `-Wunused-unsafe`, which you suppress
+Safe C 0.5.28 requires an explicit bounds mode.  Use `runtime` for ports
+that rely on hardened runtime checks, or `proven` for a proven-bounds build;
+the mode is configuration, not a way to suppress diagnostics.
+
+Then run a warning count (`-w` off, except `-Wunused-unsafe`, which you suppress
 with `-Wno-unused-unsafe` — `__unsafe` sites are intentional). Record the
 per-file counts; they are your progress bar. `-ferror-limit=0` matters: the
 first run on a large file produces hundreds of errors; you need the full list
@@ -110,8 +114,11 @@ Everything else is local; these change the shape of the code:
    `__null_terminated_to_indexable` conversion (run-time terminator scan,
    traps on contract violation). The view's upper bound is the terminator's
    address; the length is the distance; loops synthesize the terminator.
-8. **Disable SIMD/asm paths under `__SAFE_C__`** (or guard them with
-   `#ifndef __SAFE_C__`); the portable C paths must compute identical
+8. **Port or deliberately disable SIMD/asm paths under `__SAFE_C__`.** For
+   intrinsics, an audited function-level `__unsafe` kernel plus
+   `__unsafe_indexable` local cursors (or bounded views) can be used while
+   keeping public ABI declarations plain. Assembly paths remain disabled
+   unless separately ported. Portable fallbacks must compute identical
    results — the byte-identical gate proves it.
 
 ## 5. Drive the front-end tier to zero
@@ -120,7 +127,9 @@ Walk the front-end errors file by file. The categories map to
 `constraints.md`. Rules:
 
 - Never silence an error with `__unsafe` to make a file compile; never change
-  compiler flags. If no safe rewrite exists, stop and report.
+  compiler flags to suppress diagnostics. If no safe rewrite exists, stop and
+  report. Safe C 0.5.28's explicit bounds-mode flag is a required configuration
+  choice, not a diagnostic-suppression flag.
 - Don't rewrite code the errors don't point at.
 - A function's result may borrow from its parameters; it may not borrow from
   a local.
@@ -214,20 +223,23 @@ message, in PORT.md.
    every in-scope file to an object with `safecc`: a green `-fsyntax-only`
    gate does not guarantee codegen works (Safe C 0.5.25 aborts compiling
    libpng's `pngread.c` while the syntax check passes).
-6. Benchmark vs the pre-port build and report the residual honestly. zlib:
-   core 1.01-1.03x at levels 6/9 (inflate at parity), 1.37x at level 1 (the
-   least per-byte work, so the fixed check overhead weighs relatively more);
-   end-to-end gzip decompression 1.88x is ~96% the disabled hardware
-   CRC-32, not the Safe C code. tinycbor: ~5.7x on a check-heavy small-integer
-   encode microbenchmark (both Debug) — a cursor-heavy library pays the
-   per-access checks on every step. libpng: ~1.13-1.42× end-to-end (decode a
-   touch higher than encode) — SIMD is disabled in both libpng *and* the Safe
-   C zlib port, so the residual is per-access bounds checks on the per-row
-   memory ops plus the lost SIMD, not one or the other in isolation. Isolate
-   the core (raw streams, no
-   checksums) from the checksum paths before drawing conclusions; the
-   SIMD-disabled checksums dominate end-to-end numbers. Do not chase the
-   residual with `__unsafe`.
+6. Benchmark vs the pre-port build and report the residual honestly.  Earlier
+   scalar-only measurements include zlib core 1.01-1.03x at levels 6/9
+   (inflate at parity), 1.37x at level 1, and end-to-end gzip decompression
+   1.88x dominated by the then-disabled hardware CRC-32.  Current zlib, libpng,
+   and libjpeg-turbo ports can enable SIMD, so state the SIMD configuration of
+   both builds and compare like with like.  Use SIMD-versus-forced-scalar
+   output comparisons and isolate core paths from checksum paths before
+   drawing conclusions; do not chase the residual with `__unsafe`.
+7. Clean rebuilds and optimized benchmarks. Included `.c` files and forced
+   CMake compiler configurations may not track dependencies or add Release
+   flags. Rebuild from clean, verify `-O3 -DNDEBUG` in the compile commands,
+   and only then compare performance. If precision/token-substitution wrappers
+   require `-fno-safe-c-link-check`, document that deviation and keep the
+   front-end gate without the flag. For SIMD, use the audited function-level
+   `__unsafe` plus `__unsafe_indexable` cursor pattern, compile every kernel
+   to an object, and compare SIMD with scalar output; do not enable kernels
+   just to improve the benchmark.
 
 ## 8. Enforce in CI
 

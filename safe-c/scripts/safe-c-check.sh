@@ -10,6 +10,8 @@
 # Environment:
 #   SAFECXX       path to the Safe C compiler (overrides PATH lookup)
 #   SAFE_C_LOCAL  fallback: a toolchain bin directory or the compiler path
+#   SAFE_C_BOUNDS bounds mode (default: runtime; use proven for a proven-bounds
+#                 build).  Safe C 0.5.28 requires an explicit mode.
 #
 # The script looks for the compiler in this order:
 #   1. $SAFECXX environment variable
@@ -67,6 +69,12 @@ if [ -z "${SDKROOT:-}" ] && command -v xcrun >/dev/null 2>&1; then
   export SDKROOT
 fi
 
+SAFE_C_BOUNDS=${SAFE_C_BOUNDS:-runtime}
+case $SAFE_C_BOUNDS in
+  runtime|proven) ;;
+  *) echo "safe-c-check: SAFE_C_BOUNDS must be runtime or proven" >&2; exit 2 ;;
+esac
+
 if [ $# -eq 0 ]; then
   echo "usage: $0 <file.c> [file.c ...]" >&2
   exit 2
@@ -77,14 +85,14 @@ status=0
 for f in "$@"; do
   echo "safe-c-check: checking $f ..."
   # Front-end tier (the gate): bounds, null, types, casts.
-  fe=$("$SAFECC" -fsafe-c -fsyntax-only -ferror-limit=0 -w -I. \
+  fe=$("$SAFECC" -fsafe-c -fsafe-c-bounds="$SAFE_C_BOUNDS" -fsyntax-only -ferror-limit=0 -w -I. \
         -mllvm -safe-c-ownership=false "$f" 2>&1)
   nfe=$(printf '%s\n' "$fe" | grep -c ' error: ')
   # Full tier: adds the ownership rules (counted, not gated).
-  all=$("$SAFECC" -fsafe-c -fsyntax-only -ferror-limit=0 -w -I. "$f" 2>&1)
+  all=$("$SAFECC" -fsafe-c -fsafe-c-bounds="$SAFE_C_BOUNDS" -fsyntax-only -ferror-limit=0 -w -I. "$f" 2>&1)
   nall=$(printf '%s\n' "$all" | grep -c ' error: ')
   # Warnings (front-end rules; -Wunused-unsafe is suppressed on purpose).
-  nw=$("$SAFECC" -fsafe-c -fsyntax-only -ferror-limit=0 \
+  nw=$("$SAFECC" -fsafe-c -fsafe-c-bounds="$SAFE_C_BOUNDS" -fsyntax-only -ferror-limit=0 \
         -Wno-unused-unsafe -I. "$f" 2>&1 | grep -c ' warning: ')
   printf 'safe-c-check: %s: front=%d ownership=%d warnings=%d\n' \
          "$f" "$nfe" "$((nall - nfe))" "$nw"
